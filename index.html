@@ -597,6 +597,24 @@
       <div id="mined-counters-list" class="grid grid-cols-2 gap-x-2 gap-y-1 text-[10px] font-mono overflow-y-auto pr-0.5"></div>
     </div>
 
+    <!-- Weapon HUD: HP, power/reload, hotbar -->
+    <div id="weapon-hud" class="absolute left-3 bottom-12 z-10 flex flex-col gap-1.5 pointer-events-none">
+      <div class="flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-slate-900/90 backdrop-blur border border-slate-700/80 shadow-lg w-[290px]">
+        <span class="text-[10px] font-bold text-rose-300 w-6">HP</span>
+        <div class="flex-1 h-2 rounded-full bg-slate-800 overflow-hidden"><div id="hud-hp-bar" class="h-full" style="width:100%;background-color:#34d399"></div></div>
+        <span id="hud-hp-text" class="font-mono text-[10px] text-slate-200 w-14 text-right">100/100</span>
+      </div>
+      <div class="px-2.5 py-1.5 rounded-lg bg-slate-900/90 backdrop-blur border border-slate-700/80 shadow-lg w-[290px] space-y-1">
+        <div class="flex items-center gap-2">
+          <span class="text-[10px] font-bold text-amber-300 w-6">PWR</span>
+          <div class="flex-1 h-2 rounded-full bg-slate-800 overflow-hidden"><div id="hud-charge-bar" class="h-full" style="width:0%;background-color:#fbbf24"></div></div>
+        </div>
+        <div id="hud-weapon-info" class="text-[10px] font-mono text-slate-300 truncate"></div>
+        <div class="text-[9px] text-slate-500">E throw/fire &bull; M detonate remotes &bull; 1-7 select &bull; T/Y add/clear dummies</div>
+      </div>
+      <div id="weapon-hotbar" class="flex gap-1 pointer-events-auto"></div>
+    </div>
+
     <!-- Bottom Hint Bar -->
     <div id="hint-bar" class="absolute bottom-3 left-3 pointer-events-none hidden sm:flex items-center gap-2 px-2.5 py-1 rounded-md bg-slate-900/80 border border-slate-800 text-[11px] text-slate-400">
       <span><strong class="text-slate-200">Mouse</strong> Aim</span>
@@ -2370,8 +2388,39 @@
         }
       }
 
+      function playThrow(power) {
+        if (!ready()) return;
+        const t = ctx.currentTime, p = jit(0.1);
+        noise(t, 0.14 + power * 0.10, { type: 'bandpass', freq: (500 + power * 900) * p, freqEnd: (1800 + power * 1500) * p, q: 0.9, gain: 0.14 + 0.1 * power, attack: 0.02 });
+      }
+      function playBounce(k) {
+        if (!ready()) return;
+        const t = ctx.currentTime, p = jit(0.12);
+        tone(t, 0.09, { type: 'triangle', freq: (160 + k * 140) * p, freqEnd: 70, gain: 0.18 + 0.2 * k });
+        noise(t, 0.05, { type: 'bandpass', freq: 1400 * p, q: 1.4, gain: 0.12 + 0.12 * k });
+      }
+      function playExplosion(size) {
+        if (!ready()) return;
+        const t = ctx.currentTime + 0.01, k = Math.min(1, size / 90), dur = 0.35 + k * 0.9;
+        noise(t, dur, { type: 'lowpass', freq: 1800 - 900 * k, freqEnd: 120, q: 0.7, gain: 0.45 + 0.3 * k, attack: 0.005 });
+        noise(t, 0.06, { type: 'highpass', freq: 2500, gain: 0.3 });
+        tone(t, dur * 0.8, { type: 'sine', freq: 110 - 40 * k, freqEnd: 28, gain: 0.55 + 0.25 * k });
+        if (k > 0.4) noise(t + 0.12, dur * 0.7, { type: 'bandpass', freq: 300, freqEnd: 90, q: 0.6, gain: 0.25 * k });
+      }
+      function playShot() {
+        if (!ready()) return;
+        const t = ctx.currentTime;
+        noise(t, 0.05, { type: 'highpass', freq: 3000, gain: 0.45, attack: 0.001 });
+        tone(t, 0.18, { type: 'sawtooth', freq: 900, freqEnd: 90, gain: 0.22 });
+        noise(t + 0.03, 0.5, { type: 'lowpass', freq: 900, freqEnd: 150, gain: 0.18, attack: 0.01 });
+      }
+      function playBeep(freq) {
+        if (!ready()) return;
+        tone(ctx.currentTime, 0.07, { type: 'square', freq: freq || 1400, gain: 0.07 });
+      }
+
       return {
-        resume, playDig, playBreak, playFluidStep,
+        resume, playDig, playBreak, playFluidStep, playThrow, playBounce, playExplosion, playShot, playBeep,
         getVolume: () => volume,
         isMuted: () => muted,
         setVolume(v) {
@@ -3251,6 +3300,1029 @@
      * with fluid speed multipliers (Water 0.58x, Oil 0.45x), Left-Click Continuous
      * Digging, and Solid-Colliding Bouncing Pixel Particles.
      */
+    // =========================================================================
+    // WEAPON SYSTEM
+    // =========================================================================
+    // E  : hold to charge a throw, tap to drop, full charge auto-throws toward the aim direction.
+    //      For hitscan weapons (sniper) E fires instantly.
+    // M  : detonate ALL remote bombs.
+    // 1-7: select weapon (or click the hotbar). T: place training dummy at cursor, Y: remove dummies.
+    //
+    // HOW TO ADD / TWEAK A WEAPON: edit WEAPON_CONFIG below. Every field not listed falls back to
+    // WEAPON_DEFAULTS. Weapons show up in the hotbar in the order they are declared.
+    //
+    //   radius          circular hitbox radius in px (used for wall collision)
+    //   bounciness      0 = dead stop, 1 = perfectly elastic (speed kept along the wall normal)
+    //   bounceRandom    0..1  randomises bounce angle (+-0.8 rad * value) and speed (+-35% * value),
+    //                   simulates non-round objects (dynamite, mines). 0 = perfect reflection.
+    //   tangentRetain   speed kept along the wall surface when hitting it (wall friction)
+    //   friction        rolling drag per second (higher = stops sooner). Throw distance ~ speed / friction
+    //   throw           { minSpeed, maxSpeed, chargeTime }  maxSpeed = maximum throw power,
+    //                   chargeTime = seconds of holding E to reach it (and auto-throw)
+    //   fuse            seconds until detonation after leaving the miner's hand / being dropped (null = none)
+    //   detonateOnContact  explode on first wall touch (grenade)
+    //   remote          detonated by M instead of a timer
+    //   mine            { armDelay, triggerRadius }  explodes when the miner walks over it
+    //   chainReaction   true = other blasts set it off a fraction of a second later
+    //   reload          seconds before this weapon can be used again (0 = none)
+    //   blast.size      DIAMETER in px of the main blast
+    //   blast.rings     inner -> outer list. `to` = fraction of blast radius (1.0 = main edge),
+    //                   `hp` = terrain HP damage, `miner` = damage to miners/targets. Integers only.
+    //   blast.outer     { width, hp, miner }  extra damage zone `width` px beyond the main edge
+    const WEAPON_DEFAULTS = {
+      type: 'throwable',            // 'throwable' | 'hitscan'
+      radius: 5,
+      bounciness: 0.5,
+      bounceRandom: 0,
+      tangentRetain: 0.9,
+      friction: 2.0,
+      throw: { minSpeed: 70, maxSpeed: 480, chargeTime: 1.1 },
+      fuse: null,
+      detonateOnContact: false,
+      remote: false,
+      mine: null,
+      chainReaction: true,
+      reload: 0,
+      range: 900                    // hitscan only
+    };
+
+    const WEAPON_CONFIG = {
+      smallBomb: {
+        name: 'Small Bomb',
+        radius: 5, bounciness: 0.88, bounceRandom: 0.04, friction: 1.7,
+        throw: { minSpeed: 70, maxSpeed: 520, chargeTime: 1.1 },
+        fuse: 2.0,
+        blast: {
+          size: 20,
+          rings: [ { to: 0.5, hp: 8, miner: 30 }, { to: 1.0, hp: 6, miner: 22 } ],
+          outer: { width: 4, hp: 1, miner: 4 }
+        },
+        visual: { shape: 'bomb', color: '#0b0f19', accent: '#94a3b8' }
+      },
+
+      bigBomb: {
+        name: 'Big Bomb',
+        radius: 7, bounciness: 0.85, bounceRandom: 0.04, friction: 2.0,
+        throw: { minSpeed: 60, maxSpeed: 440, chargeTime: 1.2 },
+        fuse: 2.5,
+        blast: {
+          size: 40,
+          rings: [ { to: 0.4, hp: 12, miner: 70 }, { to: 1.0, hp: 6, miner: 45 } ],
+          outer: { width: 6, hp: 1, miner: 8 }
+        },
+        visual: { shape: 'bomb', color: '#0b0f19', accent: '#94a3b8' }
+      },
+
+      dynamite: {
+        name: 'Dynamite',
+        radius: 5, bounciness: 0.22, bounceRandom: 0.7, friction: 3.0,
+        throw: { minSpeed: 60, maxSpeed: 400, chargeTime: 1.2 },
+        fuse: 3.0,
+        blast: {
+          size: 80,
+          // 6hp everywhere inside = destroys cliff completely, 12hp in the core breaks ore too.
+          rings: [ { to: 0.4, hp: 12, miner: 80 }, { to: 1.0, hp: 6, miner: 50 } ],
+          outer: { width: 8, hp: 1, miner: 8 }   // 1hp scorch 8px beyond the main edge
+        },
+        visual: { shape: 'dynamite', color: '#dc2626', accent: '#7f1d1d' }
+      },
+
+      grenade: {
+        name: 'Grenade',
+        radius: 5, bounciness: 0.55, bounceRandom: 0.1, friction: 1.6,
+        throw: { minSpeed: 90, maxSpeed: 560, chargeTime: 1.0 },
+        fuse: 4.0,                    // safety fuse in case it never touches a wall
+        detonateOnContact: true,
+        blast: {
+          size: 20,
+          rings: [ { to: 0.5, hp: 10, miner: 38 }, { to: 1.0, hp: 6, miner: 25 } ],
+          outer: { width: 4, hp: 1, miner: 4 }
+        },
+        visual: { shape: 'grenade', color: '#777777', accent: '#999999' }
+      },
+
+      remoteBomb: {
+        name: 'Remote Bomb',
+        radius: 5, bounciness: 0.55, bounceRandom: 0.7, friction: 2.4,
+        throw: { minSpeed: 60, maxSpeed: 460, chargeTime: 1.0 },
+        remote: true,                 // detonate all with M
+        blast: {
+          size: 40,
+          rings: [ { to: 0.5, hp: 10, miner: 50 }, { to: 1.0, hp: 6, miner: 32 } ],
+          outer: { width: 6, hp: 1, miner: 6 }
+        },
+        visual: { shape: 'remote', color: '#475569', accent: '#ef4444' }
+      },
+
+      sniper: {
+        name: 'Sniper',
+        type: 'hitscan',
+        range: 900,
+        reload: 3.0,
+        blast: {
+          size: 5,
+          rings: [ { to: 1.0, hp: 1, miner: 12 } ],
+          outer: { width: 0, hp: 0, miner: 0 }
+        },
+        visual: { shape: 'sniper', color: '#94a3b8', accent: '#78350f' }
+      },
+
+      landmine: {
+        name: 'Landmine',
+        radius: 5, bounciness: 0.2, bounceRandom: 0.7, friction: 4.5,
+        throw: { minSpeed: 50, maxSpeed: 300, chargeTime: 1.0 },
+        mine: { armDelay: 1.0, triggerRadius: 10 },
+        blast: {
+          size: 30,
+          rings: [ { to: 0.5, hp: 14, miner: 65 }, { to: 1.0, hp: 8, miner: 42 } ],
+          outer: { width: 8, hp: 2, miner: 10 }
+        },
+        visual: { shape: 'mine', color: '#4d5a2b', accent: '#ef4444' }
+      }
+    };
+
+    // ---- compile config into runtime definitions (integers enforced) ----
+    const WEAPONS = {};
+    const WEAPON_ORDER = [];
+    (function compileWeapons() {
+      const toInt = (v) => Math.max(0, Math.round(Number(v) || 0));
+      Object.keys(WEAPON_CONFIG).forEach((key) => {
+        const cfg = WEAPON_CONFIG[key];
+        const def = Object.assign({}, WEAPON_DEFAULTS, cfg);
+        def.key = key;
+        def.throw = Object.assign({}, WEAPON_DEFAULTS.throw, cfg.throw || {});
+        def.mine = cfg.mine ? Object.assign({ armDelay: 1.0, triggerRadius: 9 }, cfg.mine) : null;
+        const b = cfg.blast || { size: 20, rings: [{ to: 1, hp: 6, miner: 20 }] };
+        def.blast = {
+          size: b.size,
+          rings: (b.rings || [{ to: 1, hp: 6, miner: 20 }])
+            .map((r) => ({ to: Math.max(0, Number(r.to) || 0), hp: toInt(r.hp), miner: toInt(r.miner) }))
+            .sort((a, c) => a.to - c.to),
+          outer: b.outer ? { width: Math.max(0, Number(b.outer.width) || 0), hp: toInt(b.outer.hp), miner: toInt(b.outer.miner) } : null
+        };
+        WEAPONS[key] = def;
+        WEAPON_ORDER.push(key);
+      });
+    })();
+
+    // ---- tunables ----
+    const DROP_TAP_SECONDS = 0.18;     // release E before this = drop at feet
+    const CONTACT_ARM_SECONDS = 0.12;  // contact grenades ignore walls for this long after spawning
+    const REST_SPEED = 5;              // px/s below which a projectile stops
+    const MAX_PROJECTILES = 200;
+    const MAX_DUMMIES = 12;
+
+    // ---- state ----
+    const projectiles = [];
+    const weaponFx = [];       // explosion flashes
+    const weaponTracers = [];  // sniper lines
+    const weaponFloaters = []; // floating damage numbers
+    const dummies = [];        // training dummies (extra damage targets)
+    const reloadLeft = {};
+    const weaponInput = { charging: false, chargeT: 0, selected: WEAPON_ORDER[0] };
+    let weaponsMapRef = null;
+    let _nx = 0, _ny = -1;
+
+    miner.hp = 100;
+    miner.maxHp = 100;
+    miner.radius = MINER_COLLISION_RADIUS;
+
+    // ---- helpers ----
+    function wrapDelta(a, b, size) {
+      let d = a - b;
+      if (appConfig.seamless !== false) d = ((d + size * 0.5) % size + size) % size - size * 0.5;
+      return d;
+    }
+
+    function solidPixel(px, py) {
+      if (appConfig.seamless !== false) {
+        px = ((px % mapWidth) + mapWidth) % mapWidth;
+        py = ((py % mapHeight) + mapHeight) % mapHeight;
+      } else if (px < 0 || px >= mapWidth || py < 0 || py >= mapHeight) {
+        return true;
+      }
+      return WALKABLE_BY_ID[currentTileIds[py * mapWidth + px]] === 0;
+    }
+
+    /** True if a circle (x, y, r) overlaps any non-walkable pixel. */
+    function circleHitsSolid(x, y, r) {
+      const rSq = r * r;
+      const x0 = Math.floor(x - r), x1 = Math.floor(x + r);
+      const y0 = Math.floor(y - r), y1 = Math.floor(y + r);
+      for (let py = y0; py <= y1; py++) {
+        for (let px = x0; px <= x1; px++) {
+          if (!solidPixel(px, py)) continue;
+          const cx = Math.max(px, Math.min(x, px + 1)) - x;
+          const cy = Math.max(py, Math.min(y, py + 1)) - y;
+          if (cx * cx + cy * cy < rSq) return true;
+        }
+      }
+      return false;
+    }
+
+    /**
+     * Wall normal = direction away from the "mass" of solid pixels around the circle.
+     * Averaging over a disk (r + 2) instead of using the single closest pixel means a lone
+     * bump or notch barely tilts the normal, so bounces look like a real round object.
+     */
+    function computeWallNormal(x, y, r, fvx, fvy) {
+      const rr = r + 2.0;
+      const rrSq = rr * rr;
+      let sx = 0, sy = 0;
+      const x0 = Math.floor(x - rr), x1 = Math.floor(x + rr);
+      const y0 = Math.floor(y - rr), y1 = Math.floor(y + rr);
+      for (let py = y0; py <= y1; py++) {
+        for (let px = x0; px <= x1; px++) {
+          const cx = px + 0.5 - x;
+          const cy = py + 0.5 - y;
+          if (cx * cx + cy * cy > rrSq) continue;
+          if (!solidPixel(px, py)) continue;
+          sx -= cx;
+          sy -= cy;
+        }
+      }
+      let len = Math.hypot(sx, sy);
+      if (len < 1e-3) {
+        const sp = Math.hypot(fvx, fvy);
+        if (sp > 1e-3) { sx = -fvx; sy = -fvy; len = sp; }
+        else { sx = 0; sy = -1; len = 1; }
+      }
+      _nx = sx / len;
+      _ny = sy / len;
+    }
+
+    function pushProjectileOutOfWalls(p) {
+      const r = p.def.radius;
+      for (let i = 0; i < 40; i++) {
+        if (!circleHitsSolid(p.x, p.y, r)) return;
+        computeWallNormal(p.x, p.y, r, p.vx, p.vy);
+        p.x += _nx * 0.5;
+        p.y += _ny * 0.5;
+      }
+    }
+
+    function wrapPos(o) {
+      if (appConfig.seamless !== false) {
+        o.x = ((o.x % mapWidth) + mapWidth) % mapWidth;
+        o.y = ((o.y % mapHeight) + mapHeight) % mapHeight;
+      }
+    }
+
+    function blastDamageAt(blast, R, d, field) {
+      const rings = blast.rings;
+      for (let i = 0; i < rings.length; i++) {
+        if (d <= rings[i].to * R) return rings[i][field];
+      }
+      const o = blast.outer;
+      if (o && d <= R + o.width) return o[field];
+      return 0;
+    }
+
+    // ---- targets (miner + dummies) ----
+    function getTargets() {
+      const list = [];
+      if (miner.active) list.push(miner);
+      for (let i = 0; i < dummies.length; i++) if (!dummies[i].dead) list.push(dummies[i]);
+      return list;
+    }
+
+    function damageTarget(t, dmg) {
+      if (dmg <= 0 || t.hp <= 0) return;
+      t.hp = Math.max(0, t.hp - dmg);
+      weaponFloaters.push({ x: t.x, y: t.y - 10, text: `-${dmg}`, life: 0.9, color: t === miner ? '#fb7185' : '#fde047' });
+      if (t.hp > 0) return;
+      if (t === miner) {
+        showToast('You died! Respawned.', 'warn');
+        weaponInput.charging = false;
+        miner.hp = miner.maxHp;
+        respawnMinerAt(miner.x, miner.y, false);
+      } else {
+        t.dead = true;
+        t.respawnIn = 2.5;
+      }
+    }
+
+    function placeDummyAtCursor() {
+      if (mouseScreenX === null || !currentTileIds) return;
+      if (dummies.length >= MAX_DUMMIES) dummies.shift();
+      const o = { x: (mouseScreenX - camX) / camZoom, y: (mouseScreenY - camY) / camZoom };
+      wrapPos(o);
+      dummies.push({ x: o.x, y: o.y, radius: 8, hp: 100, maxHp: 100, dead: false, respawnIn: 0 });
+    }
+
+    // ---- terrain damage ----
+    function applyBlastToTerrain(cx, cy, blast, particleProb) {
+      if (!currentTileIds || !hpMap) return;
+      const isSeamless = appConfig.seamless !== false;
+      const R = blast.size * 0.5;
+      const reach = R + (blast.outer ? blast.outer.width : 0);
+      const reachSq = reach * reach;
+      const minX = Math.floor(cx - reach), maxX = Math.ceil(cx + reach);
+      const minY = Math.floor(cy - reach), maxY = Math.ceil(cy + reach);
+      const { fallbackABGR, texEntries } = build256PaletteAndTextures();
+      let changed = false;
+      let broken = 0;
+
+      for (let py = minY; py <= maxY; py++) {
+        const dy = (py + 0.5) - cy;
+        const dySq = dy * dy;
+        if (dySq > reachSq) continue;
+        let wy = py;
+        if (isSeamless) wy = ((py % mapHeight) + mapHeight) % mapHeight;
+        else if (py < 0 || py >= mapHeight) continue;
+        const rowOffset = wy * mapWidth;
+
+        for (let px = minX; px <= maxX; px++) {
+          const dx = (px + 0.5) - cx;
+          const dSq = dx * dx + dySq;
+          if (dSq > reachSq) continue;
+          let wx = px;
+          if (isSeamless) wx = ((px % mapWidth) + mapWidth) % mapWidth;
+          else if (px < 0 || px >= mapWidth) continue;
+
+          const idx = rowOffset + wx;
+          const tid = currentTileIds[idx];
+          if (DIGGABLE_BY_ID[tid] !== 1 || hpMap[idx] === 0) continue;
+
+          const dmg = blastDamageAt(blast, R, Math.sqrt(dSq), 'hp');
+          if (dmg <= 0) continue;
+          changed = true;
+
+          const nh = hpMap[idx] - dmg;
+          if (nh > 0) { hpMap[idx] = nh; continue; }
+
+          // --- pixel destroyed: debris, loot, counters ---
+          if (digParticles.length < MAX_DEBRIS_PARTICLES && Math.random() < particleProb) {
+            const tex = texEntries[tid];
+            const srcABGR = tex
+              ? tex.data[(wy % tex.height) * tex.width + (wx % tex.width)]
+              : fallbackABGR[tid];
+            const dist = Math.sqrt(dSq);
+            const baseAngle = dist > 0.01 ? Math.atan2(dy, dx) : Math.random() * Math.PI * 2;
+            const a = baseAngle + (Math.random() - 0.5) * 0.7;
+            const sp = 40 + Math.random() * (60 + R * 2.5);
+            digParticles.push({
+              x: wx + 0.5, y: wy + 0.5,
+              vx: Math.cos(a) * sp, vy: Math.sin(a) * sp,
+              life: PARTICLE_LIFETIME_SEC, maxLife: PARTICLE_LIFETIME_SEC,
+              color: abgrToCssRgb(srcABGR),
+              size: Math.random() < 0.15 ? 1.6 : 1,
+              isCircle: false
+            });
+          }
+          const droppedKey = rollDropItemForTileId(tid);
+          if (droppedKey) {
+            minedCounts[droppedKey] = (minedCounts[droppedKey] || 0) + 1;
+            minedHudDirty = true;
+          }
+          currentCounts[tid] = Math.max(0, (currentCounts[tid] || 0) - 1);
+          currentCounts[0] = (currentCounts[0] || 0) + 1;
+          currentTileIds[idx] = 0;
+          hpMap[idx] = 0;
+          maxHpMap[idx] = 0;
+          broken++;
+        }
+      }
+
+      if (changed) updateDirtyRegionsWrapped(minX - 1, minY - 1, maxX + 1, maxY + 1);
+      if (broken > 0) statsRefreshTimer = 1;
+    }
+
+    function applyBlastToTargets(cx, cy, blast) {
+      const R = blast.size * 0.5;
+      const targets = getTargets();
+      for (let i = 0; i < targets.length; i++) {
+        const t = targets[i];
+        const dx = wrapDelta(t.x, cx, mapWidth);
+        const dy = wrapDelta(t.y, cy, mapHeight);
+        const d = Math.max(0, Math.hypot(dx, dy) - t.radius);
+        damageTarget(t, blastDamageAt(blast, R, d, 'miner'));
+      }
+    }
+
+    function explodeAt(x, y, def, silent) {
+      const blast = def.blast;
+      const R = blast.size * 0.5;
+      const reach = R + (blast.outer ? blast.outer.width : 0);
+
+      applyBlastToTerrain(x, y, blast, blast.size <= 24 ? 1.0 : 0.35);
+      applyBlastToTargets(x, y, blast);
+
+      // chain reaction: nearby armed explosives go off a moment later
+      for (let i = 0; i < projectiles.length; i++) {
+        const q = projectiles[i];
+        if (!q.def.chainReaction) continue;
+        const d = Math.hypot(wrapDelta(q.x, x, mapWidth), wrapDelta(q.y, y, mapHeight));
+        if (d <= reach + q.def.radius) {
+          //const delay = 0.08 + Math.random() * 0.12;
+          const delay = 0;
+          q.timer = q.timer === null ? delay : Math.min(q.timer, delay);
+        }
+      }
+
+      weaponFx.push({ x, y, R: Math.max(R, 3), t: 0, dur: 0.22 + R * 0.006, small: silent });
+      if (!silent) Sound.playExplosion(blast.size);
+    }
+
+    // ---- projectiles ----
+    function spawnProjectile(def, x, y, vx, vy) {
+      const p = {
+        def, x, y, vx, vy,
+        age: 0,
+        timer: def.fuse === null ? null : def.fuse,
+        angle: Math.random() * Math.PI * 2,
+        spin: (Math.random() < 0.5 ? -1 : 1) * (0.6 + Math.random()),
+        armed: !def.mine,
+        lastBounceSnd: 0
+      };
+      if (projectiles.length >= MAX_PROJECTILES) projectiles.shift();
+      pushProjectileOutOfWalls(p);
+      projectiles.push(p);
+      return p;
+    }
+
+    /** returns 0 = no contact, 1 = bounced, 2 = detonate on contact */
+    function collideProjectile(p) {
+      const def = p.def;
+      const r = def.radius;
+      if (!circleHitsSolid(p.x, p.y, r)) return 0;
+
+      computeWallNormal(p.x, p.y, r, p.vx, p.vy);
+      const nx = _nx, ny = _ny;
+
+      // push out of the wall along the smoothed normal
+      for (let i = 0; i < 40; i++) {
+        p.x += nx * 0.5;
+        p.y += ny * 0.5;
+        if (!circleHitsSolid(p.x, p.y, r)) break;
+      }
+
+      if (def.detonateOnContact && p.age >= CONTACT_ARM_SECONDS) return 2;
+
+      const vn = p.vx * nx + p.vy * ny;
+      if (vn >= 0) return 1; // already moving away
+
+      const tx = p.vx - vn * nx;
+      const ty = p.vy - vn * ny;
+      let vx = tx * def.tangentRetain - vn * def.bounciness * nx;
+      let vy = ty * def.tangentRetain - vn * def.bounciness * ny;
+
+      if (def.bounceRandom > 0) {
+        const jitter = (Math.random() * 2 - 1) * def.bounceRandom * 0.8;
+        const c = Math.cos(jitter), s = Math.sin(jitter);
+        const rvx = vx * c - vy * s;
+        const rvy = vx * s + vy * c;
+        const k = 1 + (Math.random() * 2 - 1) * def.bounceRandom * 0.35;
+        vx = rvx * k;
+        vy = rvy * k;
+        const out = vx * nx + vy * ny;
+        if (out < 0) { vx -= 2 * out * nx; vy -= 2 * out * ny; } // never leave into the wall
+      }
+      p.vx = vx;
+      p.vy = vy;
+      p.spin = (Math.random() < 0.5 ? -1 : 1) * (0.6 + Math.random());
+
+      const impact = -vn;
+      if (impact > 35 && p.age - p.lastBounceSnd > 0.07) {
+        p.lastBounceSnd = p.age;
+        Sound.playBounce(Math.min(1, impact / 320));
+      }
+      return 1;
+    }
+
+    function updateProjectiles(dt, pending) {
+      const seamless = appConfig.seamless !== false;
+      for (let i = 0; i < projectiles.length; i++) {
+        const p = projectiles[i];
+        const def = p.def;
+        p.age += dt;
+
+        if (p.timer !== null) {
+          p.timer -= dt;
+          if (p.timer <= 0) { pending.push(p); continue; }
+        }
+
+        if (def.mine && miner.active) {
+          const md = Math.hypot(wrapDelta(miner.x, p.x, mapWidth), wrapDelta(miner.y, p.y, mapHeight));
+          if (!p.armed) {
+            if (p.age >= def.mine.armDelay && md > def.mine.triggerRadius + 3) {
+              p.armed = true;
+              Sound.playBeep(1900);
+            }
+          } else if (md <= def.mine.triggerRadius) {
+            pending.push(p);
+            continue;
+          }
+        }
+
+        const speed = Math.hypot(p.vx, p.vy);
+        if (speed > 0) {
+          const n = Math.max(1, Math.ceil((speed * dt) / 1.5));
+          const h = dt / n;
+          let boom = false;
+          for (let s = 0; s < n; s++) {
+            p.x += p.vx * h;
+            p.y += p.vy * h;
+            if (seamless) wrapPos(p);
+            if (collideProjectile(p) === 2) { boom = true; break; }
+          }
+          if (boom) { pending.push(p); continue; }
+
+          const f = Math.exp(-def.friction * dt);
+          p.vx *= f;
+          p.vy *= f;
+          const sp2 = Math.hypot(p.vx, p.vy);
+          if (sp2 < REST_SPEED) { p.vx = 0; p.vy = 0; }
+          else p.angle += p.spin * sp2 * dt * 0.04;
+        }
+      }
+    }
+
+    // ---- using weapons ----
+    function selectWeapon(key) {
+      if (!WEAPONS[key]) return;
+      weaponInput.selected = key;
+      weaponInput.charging = false;
+      refreshHotbarSelection();
+    }
+
+    function startReload(def) {
+      if (def.reload > 0) reloadLeft[def.key] = def.reload;
+    }
+
+    function dropWeapon(def) {
+      spawnProjectile(def, miner.x, miner.y, 0, 0);
+      startReload(def);
+    }
+
+    function throwWeapon(def, power) {
+      const t = def.throw;
+      const sp = t.minSpeed + (t.maxSpeed - t.minSpeed) * Math.max(0, Math.min(1, power));
+      spawnProjectile(def, miner.x, miner.y, Math.cos(miner.facingAngle) * sp, Math.sin(miner.facingAngle) * sp);
+      Sound.playThrow(power);
+      miner.swingTimer = MINER_DIG_COOLDOWN_MS;
+      startReload(def);
+    }
+
+    function fireHitscan(def) {
+      const a = miner.facingAngle;
+      const cx = Math.cos(a), cy = Math.sin(a);
+      const startD = 7;
+      const targets = getTargets().filter((t) => t !== miner);
+      let hitX = miner.x + cx * def.range;
+      let hitY = miner.y + cy * def.range;
+      let hit = false;
+
+      for (let d = startD; d <= def.range; d += 1) {
+        const x = miner.x + cx * d;
+        const y = miner.y + cy * d;
+        if (solidPixel(Math.floor(x), Math.floor(y))) {
+          hitX = Math.floor(x) + 0.5; hitY = Math.floor(y) + 0.5; hit = true; break;
+        }
+        let tgt = false;
+        for (let i = 0; i < targets.length; i++) {
+          const t = targets[i];
+          if (Math.hypot(wrapDelta(t.x, x, mapWidth), wrapDelta(t.y, y, mapHeight)) <= t.radius) { tgt = true; break; }
+        }
+        if (tgt) { hitX = x; hitY = y; hit = true; break; }
+      }
+
+      weaponTracers.push({
+        x0: miner.x + cx * startD, y0: miner.y + cy * startD,
+        x1: hitX, y1: hitY, life: 0.14, max: 0.14
+      });
+      Sound.playShot();
+      miner.swingTimer = MINER_DIG_COOLDOWN_MS;
+      if (hit) explodeAt(hitX, hitY, def, true);
+      startReload(def);
+    }
+
+    function detonateRemotes() {
+      const list = projectiles.filter((p) => p.def.remote).sort((a, b) => a.age - b.age);
+      if (list.length === 0) return;
+      list.forEach((p, i) => {
+        //p.timer = 0.04 + i * 0.05;
+        p.timer = 0; // blow up everything at once instantly.
+      });
+      Sound.playBeep(1000);
+    }
+
+    function onWeaponKeyDown(e) {
+      if (!miner.active || !currentTileIds) return;
+      const def = WEAPONS[weaponInput.selected];
+      if (e.code === 'KeyE') {
+        if (e.repeat) return;
+        if ((reloadLeft[def.key] || 0) > 0) return;
+        if (def.type === 'hitscan') { fireHitscan(def); return; }
+        weaponInput.charging = true;
+        weaponInput.chargeT = 0;
+      } else if (e.code === 'KeyM' && !e.repeat) {
+        detonateRemotes();
+      } else if (e.code === 'KeyT' && !e.repeat) {
+        placeDummyAtCursor();
+      } else if (e.code === 'KeyY' && !e.repeat) {
+        dummies.length = 0;
+      } else if (/^(Digit|Numpad)[1-9]$/.test(e.code) && !e.repeat) {
+        const idx = parseInt(e.code.slice(-1), 10) - 1;
+        if (idx < WEAPON_ORDER.length) selectWeapon(WEAPON_ORDER[idx]);
+      }
+    }
+
+    function onWeaponKeyUp(e) {
+      if (e.code !== 'KeyE' || !weaponInput.charging) return;
+      const def = WEAPONS[weaponInput.selected];
+      const t = weaponInput.chargeT;
+      weaponInput.charging = false;
+      if (t < DROP_TAP_SECONDS) dropWeapon(def);
+      else throwWeapon(def, t / def.throw.chargeTime);
+    }
+
+    // ---- per-frame update ----
+    function updateWeapons(dt) {
+      if (weaponsMapRef !== currentTileIds) {
+        // new map generated: wipe everything in flight
+        weaponsMapRef = currentTileIds;
+        projectiles.length = 0;
+        weaponFx.length = 0;
+        weaponTracers.length = 0;
+        weaponFloaters.length = 0;
+        weaponInput.charging = false;
+        miner.hp = miner.maxHp;
+        dummies.forEach((d) => { d.hp = d.maxHp; d.dead = false; });
+      }
+      let active = false;
+
+      for (const k in reloadLeft) {
+        if (reloadLeft[k] > 0) { reloadLeft[k] = Math.max(0, reloadLeft[k] - dt); active = true; }
+      }
+
+      if (weaponInput.charging) {
+        const def = WEAPONS[weaponInput.selected];
+        weaponInput.chargeT += dt;
+        active = true;
+        if (weaponInput.chargeT >= def.throw.chargeTime) {
+          weaponInput.charging = false;
+          throwWeapon(def, 1.0); // maxed out: auto-throw toward aim direction
+        }
+      }
+
+      if (projectiles.length > 0) {
+        const pending = [];
+        updateProjectiles(dt, pending);
+        for (let i = 0; i < pending.length; i++) {
+          const idx = projectiles.indexOf(pending[i]);
+          if (idx < 0) continue;
+          projectiles.splice(idx, 1);
+          explodeAt(pending[i].x, pending[i].y, pending[i].def, false);
+        }
+        active = true;
+      }
+
+      for (let i = 0; i < dummies.length; i++) {
+        const d = dummies[i];
+        if (d.dead) {
+          d.respawnIn -= dt;
+          if (d.respawnIn <= 0) { d.dead = false; d.hp = d.maxHp; }
+          active = true;
+        }
+      }
+      for (let i = weaponFx.length - 1; i >= 0; i--) {
+        weaponFx[i].t += dt;
+        if (weaponFx[i].t >= weaponFx[i].dur) weaponFx.splice(i, 1);
+        active = true;
+      }
+      for (let i = weaponTracers.length - 1; i >= 0; i--) {
+        weaponTracers[i].life -= dt;
+        if (weaponTracers[i].life <= 0) weaponTracers.splice(i, 1);
+        active = true;
+      }
+      for (let i = weaponFloaters.length - 1; i >= 0; i--) {
+        const f = weaponFloaters[i];
+        f.life -= dt;
+        f.y -= 16 * dt;
+        if (f.life <= 0) weaponFloaters.splice(i, 1);
+        active = true;
+      }
+
+      updateWeaponHud();
+      return active;
+    }
+
+    // ---- drawing ----
+    function spriteExtent(def) {
+      const r = def.radius;
+      switch (def.visual.shape) {
+        case 'dynamite': return 9;
+        case 'sniper': return 11;
+        case 'grenade': return r * 1.5;
+        default: return r * 1.5;
+      }
+    }
+
+    /** Draws a weapon sprite centered at the current origin. `p` = live projectile or null (icon). */
+    function drawWeaponSprite(ctx, def, p) {
+      const v = def.visual;
+      const r = def.radius;
+      const now = performance.now();
+      const fusing = p && p.timer !== null && !def.remote;
+      const flash = fusing && p.timer < 0.6 && Math.floor(p.timer * 14) % 2 === 0;
+      const spark = (x, y) => {
+        ctx.fillStyle = (Math.floor(now / 70) % 2) ? '#fde047' : '#fb923c';
+        ctx.beginPath();
+        ctx.arc(x, y, 1.1 + (p ? Math.random() * 0.5 : 0.3), 0, Math.PI * 2);
+        ctx.fill();
+      };
+
+      ctx.save();
+      switch (v.shape) {
+        case 'bomb': {
+          ctx.fillStyle = v.color;
+          ctx.beginPath(); ctx.arc(0, 0, r, 0, Math.PI * 2); ctx.fill();
+          ctx.strokeStyle = 'rgba(148,163,184,0.45)'; ctx.lineWidth = 0.6; ctx.stroke();
+          ctx.fillStyle = 'rgba(255,255,255,0.35)';
+          ctx.beginPath(); ctx.arc(-r * 0.35, -r * 0.35, r * 0.28, 0, Math.PI * 2); ctx.fill();
+          ctx.strokeStyle = '#a16207'; ctx.lineWidth = 0.9;
+          ctx.beginPath(); ctx.moveTo(0, -r); ctx.lineTo(r * 0.4, -r * 1.4); ctx.stroke();
+          if (fusing || !p) spark(r * 0.4, -r * 1.4);
+          break;
+        }
+        case 'dynamite': {
+          ctx.rotate(p ? p.angle : -0.6);
+          ctx.fillStyle = v.color; ctx.fillRect(-7, -2.5, 14, 5);
+          ctx.fillStyle = v.accent; ctx.fillRect(-4.5, -2.5, 1.4, 5); ctx.fillRect(3, -2.5, 1.4, 5);
+          ctx.strokeStyle = '#fde68a'; ctx.lineWidth = 0.8;
+          ctx.beginPath(); ctx.moveTo(7, 0); ctx.quadraticCurveTo(9.5, -1, 10.5, -3); ctx.stroke();
+          if (fusing || !p) spark(10.5, -3);
+          break;
+        }
+        case 'grenade': {
+          ctx.fillStyle = v.color;
+          ctx.beginPath(); ctx.ellipse(0, 0, r * 0.95, r * 1.15, 0, 0, Math.PI * 2); ctx.fill();
+          ctx.strokeStyle = 'rgba(0,0,0,0.4)'; ctx.lineWidth = 0.6;
+          ctx.beginPath(); ctx.moveTo(-r * 0.9, -r * 0.3); ctx.lineTo(r * 0.9, -r * 0.3);
+          ctx.moveTo(-r * 0.9, r * 0.35); ctx.lineTo(r * 0.9, r * 0.35); ctx.stroke();
+          ctx.fillStyle = v.accent; ctx.fillRect(-1.2, -r * 1.35, 2.4, r * 0.5);
+          ctx.strokeStyle = v.accent; ctx.lineWidth = 0.7;
+          ctx.beginPath(); ctx.arc(r * 0.7, -r * 1.2, 1.4, 0, Math.PI * 2); ctx.stroke();
+          break;
+        }
+        case 'remote': {
+          ctx.fillStyle = v.color;
+          ctx.beginPath(); ctx.arc(0, 0, r, 0, Math.PI * 2); ctx.fill();
+          ctx.strokeStyle = '#1e293b'; ctx.lineWidth = 0.8;
+          ctx.beginPath(); ctx.arc(0, 0, r * 0.62, 0, Math.PI * 2); ctx.stroke();
+          const on = !p || p.timer !== null || Math.floor(now / 400) % 2 === 0;
+          ctx.fillStyle = on ? v.accent : '#450a0a';
+          ctx.beginPath(); ctx.arc(0, 0, r * 0.32, 0, Math.PI * 2); ctx.fill();
+          break;
+        }
+        case 'mine': {
+          ctx.fillStyle = '#2b3317';
+          ctx.beginPath(); ctx.arc(0, 0, r * 1.05, 0, Math.PI * 2); ctx.fill();
+          ctx.fillStyle = v.color;
+          ctx.beginPath(); ctx.arc(0, 0, r * 0.85, 0, Math.PI * 2); ctx.fill();
+          ctx.fillStyle = '#1a2010';
+          ctx.beginPath(); ctx.arc(0, 0, r * 0.35, 0, Math.PI * 2); ctx.fill();
+          const lit = p ? (p.armed && Math.floor(now / 350) % 2 === 0) : true;
+          ctx.fillStyle = lit ? v.accent : '#450a0a';
+          ctx.beginPath(); ctx.arc(0, 0, r * 0.18, 0, Math.PI * 2); ctx.fill();
+          break;
+        }
+        case 'sniper': {
+          ctx.rotate(-0.5);
+          ctx.fillStyle = v.accent; ctx.fillRect(-10, -1.7, 6, 3.4);
+          ctx.fillStyle = v.color; ctx.fillRect(-5, -1, 15, 2);
+          ctx.fillStyle = '#1f2937'; ctx.fillRect(-2, -3.6, 6, 2);
+          break;
+        }
+        default: {
+          ctx.fillStyle = v.color;
+          ctx.beginPath(); ctx.arc(0, 0, r, 0, Math.PI * 2); ctx.fill();
+        }
+      }
+      if (flash) {
+        ctx.globalAlpha = 0.55;
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath(); ctx.arc(0, 0, r * 1.05, 0, Math.PI * 2); ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    function drawWeaponsAtOffset(ox, oy) {
+      // training dummies
+      for (let i = 0; i < dummies.length; i++) {
+        const d = dummies[i];
+        if (d.dead) continue;
+        const x = d.x + ox, y = d.y + oy;
+        vCtx.fillStyle = '#e2e8f0';
+        vCtx.beginPath(); vCtx.arc(x, y, d.radius, 0, Math.PI * 2); vCtx.fill();
+        vCtx.fillStyle = '#dc2626';
+        vCtx.beginPath(); vCtx.arc(x, y, d.radius * 0.66, 0, Math.PI * 2); vCtx.fill();
+        vCtx.fillStyle = '#e2e8f0';
+        vCtx.beginPath(); vCtx.arc(x, y, d.radius * 0.33, 0, Math.PI * 2); vCtx.fill();
+        vCtx.fillStyle = 'rgba(0,0,0,0.6)'; vCtx.fillRect(x - 9, y - d.radius - 5, 18, 2.4);
+        vCtx.fillStyle = '#4ade80'; vCtx.fillRect(x - 9, y - d.radius - 5, 18 * (d.hp / d.maxHp), 2.4);
+      }
+
+      // charge aim line (shows where a throw would roughly come to rest)
+      if (weaponInput.charging && weaponInput.chargeT >= DROP_TAP_SECONDS && miner.active) {
+        const def = WEAPONS[weaponInput.selected];
+        const power = Math.min(1, weaponInput.chargeT / def.throw.chargeTime);
+        const sp = def.throw.minSpeed + (def.throw.maxSpeed - def.throw.minSpeed) * power;
+        const dist = sp / def.friction;
+        const mx = miner.x + ox, my = miner.y + oy;
+        const ex = mx + Math.cos(miner.facingAngle) * dist;
+        const ey = my + Math.sin(miner.facingAngle) * dist;
+        vCtx.save();
+        vCtx.strokeStyle = power >= 1 ? 'rgba(248,113,113,0.9)' : 'rgba(253,224,71,0.8)';
+        vCtx.lineWidth = Math.max(0.5, 1.0 / camZoom * 1.5);
+        vCtx.setLineDash([3, 3]);
+        vCtx.beginPath(); vCtx.moveTo(mx, my); vCtx.lineTo(ex, ey); vCtx.stroke();
+        vCtx.setLineDash([]);
+        vCtx.beginPath(); vCtx.arc(ex, ey, 2.2, 0, Math.PI * 2); vCtx.stroke();
+        vCtx.restore();
+      }
+
+      // projectiles
+      for (let i = 0; i < projectiles.length; i++) {
+        const p = projectiles[i];
+        vCtx.save();
+        vCtx.translate(p.x + ox, p.y + oy);
+        vCtx.scale(0.5, 0.5);
+        drawWeaponSprite(vCtx, p.def, p);
+        vCtx.restore();
+      }
+
+      // sniper tracers
+      for (let i = 0; i < weaponTracers.length; i++) {
+        const t = weaponTracers[i];
+        vCtx.save();
+        vCtx.globalAlpha = Math.max(0, t.life / t.max);
+        vCtx.strokeStyle = '#fef9c3';
+        vCtx.lineWidth = Math.max(0.5, 1.0 / camZoom * 1.5);
+        vCtx.beginPath(); vCtx.moveTo(t.x0 + ox, t.y0 + oy); vCtx.lineTo(t.x1 + ox, t.y1 + oy); vCtx.stroke();
+        vCtx.restore();
+      }
+
+      // explosions
+      for (let i = 0; i < weaponFx.length; i++) {
+        const f = weaponFx[i];
+        const k = f.t / f.dur;
+        const x = f.x + ox, y = f.y + oy;
+        const rad = f.R * (0.55 + 0.6 * k);
+        vCtx.save();
+        vCtx.globalAlpha = Math.max(0, 1 - k);
+        const g = vCtx.createRadialGradient(x, y, 0, x, y, rad);
+        g.addColorStop(0, '#ffffff');
+        g.addColorStop(0.35, '#fde68a');
+        g.addColorStop(0.7, '#fb923c');
+        g.addColorStop(1, 'rgba(220,38,38,0)');
+        vCtx.fillStyle = g;
+        vCtx.beginPath(); vCtx.arc(x, y, rad, 0, Math.PI * 2); vCtx.fill();
+        if (!f.small) {
+          vCtx.strokeStyle = 'rgba(255,255,255,0.7)';
+          vCtx.lineWidth = Math.max(0.6, 1.2 / camZoom * 1.5);
+          vCtx.beginPath(); vCtx.arc(x, y, f.R * (0.4 + 0.9 * k), 0, Math.PI * 2); vCtx.stroke();
+        }
+        vCtx.restore();
+      }
+
+      // floating damage numbers
+      if (weaponFloaters.length) {
+        vCtx.save();
+        vCtx.font = '700 7px "JetBrains Mono", monospace';
+        vCtx.textAlign = 'center';
+        for (let i = 0; i < weaponFloaters.length; i++) {
+          const f = weaponFloaters[i];
+          vCtx.globalAlpha = Math.max(0, Math.min(1, f.life / 0.4));
+          vCtx.fillStyle = '#000';
+          vCtx.fillText(f.text, f.x + ox + 0.5, f.y + oy + 0.5);
+          vCtx.fillStyle = f.color;
+          vCtx.fillText(f.text, f.x + ox, f.y + oy);
+        }
+        vCtx.restore();
+      }
+    }
+
+    // ---- HUD ----
+    let hudCache = { hp: -1, charge: -1, info: '', reload: '' };
+
+    function buildWeaponHud() {
+      const bar = document.getElementById('weapon-hotbar');
+      if (!bar) return;
+      bar.innerHTML = '';
+      WEAPON_ORDER.forEach((key, i) => {
+        const def = WEAPONS[key];
+        const btn = document.createElement('button');
+        btn.dataset.wkey = key;
+        btn.className = 'weapon-slot relative w-[46px] h-[46px] rounded-lg border bg-slate-900/90 border-slate-700 flex items-center justify-center transition';
+        const tip = [`${def.name}`, `Blast: ${def.blast.size}px`];
+        if (def.reload > 0) tip.push(`Reload: ${def.reload}s`);
+        if (def.fuse !== null) tip.push(`Fuse: ${def.fuse}s`);
+        if (def.remote) tip.push('Detonate with M');
+        if (def.detonateOnContact) tip.push('Explodes on wall contact');
+        if (def.mine) tip.push('Explodes when stepped on');
+        btn.title = tip.join('\n');
+        btn.innerHTML = `
+          <span class="absolute top-0.5 left-1 text-[9px] font-mono text-slate-400">${i + 1}</span>
+          <canvas width="34" height="34" class="w-[34px] h-[34px]"></canvas>
+          <span class="wslot-reload hidden absolute inset-0 rounded-lg bg-slate-950/75 items-center justify-center text-[10px] font-mono text-amber-300"></span>`;
+        const ictx = btn.querySelector('canvas').getContext('2d');
+        ictx.translate(17, 17);
+        const sc = 13 / spriteExtent(def);
+        ictx.scale(sc, sc);
+        drawWeaponSprite(ictx, def, null);
+        btn.addEventListener('mousedown', (e) => e.stopPropagation());
+        btn.addEventListener('click', () => { selectWeapon(key); btn.blur(); });
+        bar.appendChild(btn);
+      });
+      refreshHotbarSelection();
+    }
+    
+    /*
+    .bg-focused-item {
+      background-color: rgb(25 25 25 / 1);
+    }
+    */
+
+    function refreshHotbarSelection() {
+      document.querySelectorAll('.weapon-slot').forEach((b) => {
+        const on = b.dataset.wkey === weaponInput.selected;
+        b.classList.toggle('border-sky-400', on);
+        b.classList.toggle('bg-sky-600/30', on);
+        //b.classList.toggle('bg-focused-item', on); // cant get it to work with custom css class...
+        
+        b.classList.toggle('border-slate-700', !on);
+      });
+      hudCache.info = '';
+    }
+
+    function updateWeaponHud() {
+      const hpBar = document.getElementById('hud-hp-bar');
+      if (!hpBar) return;
+      const def = WEAPONS[weaponInput.selected];
+
+      if (hudCache.hp !== miner.hp) {
+        hudCache.hp = miner.hp;
+        const pct = Math.max(0, Math.min(100, (miner.hp / miner.maxHp) * 100));
+        hpBar.style.width = `${pct}%`;
+        hpBar.style.backgroundColor = pct > 50 ? '#34d399' : (pct > 25 ? '#fbbf24' : '#f43f5e');
+        document.getElementById('hud-hp-text').textContent = `${miner.hp}/${miner.maxHp}`;
+      }
+
+      const rl = reloadLeft[def.key] || 0;
+      let charge = 0;
+      let info;
+      if (rl > 0) {
+        charge = 1 - rl / def.reload;
+        info = `${def.name} — reloading ${rl.toFixed(1)}s`;
+      } else if (def.type === 'hitscan') {
+        info = `${def.name} — E to fire`;
+      } else if (weaponInput.charging) {
+        charge = Math.min(1, weaponInput.chargeT / def.throw.chargeTime);
+        info = weaponInput.chargeT < DROP_TAP_SECONDS
+          ? `${def.name} — release to drop`
+          : `${def.name} — power ${Math.round(charge * 100)}%`;
+      } else {
+        info = `${def.name} — tap E drop • hold E throw`;
+      }
+      const chargeKey = Math.round(charge * 100);
+      if (hudCache.charge !== chargeKey) {
+        hudCache.charge = chargeKey;
+        const cb = document.getElementById('hud-charge-bar');
+        cb.style.width = `${chargeKey}%`;
+        cb.style.backgroundColor = rl > 0 ? '#64748b' : (chargeKey >= 100 ? '#f87171' : '#fbbf24');
+      }
+      if (hudCache.info !== info) {
+        hudCache.info = info;
+        document.getElementById('hud-weapon-info').textContent = info;
+      }
+
+      // hotbar reload overlays
+      const rlKey = WEAPON_ORDER.map((k) => (reloadLeft[k] > 0 ? reloadLeft[k].toFixed(1) : '')).join('|');
+      if (hudCache.reload !== rlKey) {
+        hudCache.reload = rlKey;
+        document.querySelectorAll('.weapon-slot').forEach((b) => {
+          const left = reloadLeft[b.dataset.wkey] || 0;
+          const ov = b.querySelector('.wslot-reload');
+          ov.classList.toggle('hidden', left <= 0);
+          ov.classList.toggle('flex', left > 0);
+          ov.textContent = left > 0 ? left.toFixed(1) : '';
+        });
+      }
+    }
+
+    function initWeapons() {
+      buildWeaponHud();
+      window.addEventListener('keydown', (e) => {
+        const tag = e.target && e.target.tagName;
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+        onWeaponKeyDown(e);
+      });
+      window.addEventListener('keyup', onWeaponKeyUp);
+      window.addEventListener('blur', () => { weaponInput.charging = false; });
+    }
+
     function gameSimulationLoop(now) {
       const dt = Math.min(0.05, (now - lastFrameTime) / 1000);
       lastFrameTime = now;
@@ -3336,6 +4408,8 @@
           needsRender = true;
         }
       }
+
+      if (currentTileIds && updateWeapons(dt)) needsRender = true;
 
       // Update Physical Debris Particles with Solid-Wall Reflection/Bouncing & 4s Lifetime
       if (digParticles.length > 0 && currentTileIds) {
@@ -3504,6 +4578,7 @@
       if (!miner.active) return;
       const mx = miner.x + offsetX;
       const my = miner.y + offsetY;
+      drawWeaponsAtOffset(offsetX, offsetY);
 
       // 1. Physical pixel-copied debris particles
       for (let i = 0; i < digParticles.length; i++) {
@@ -5011,6 +6086,7 @@
     window.addEventListener('load', async () => {
       loadConfigFromURL();
       bindStaticControls();
+      initWeapons();
       syncUIFromConfig();
       await loadAllConfiguredTextures();
       resizeViewportCanvas();
