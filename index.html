@@ -2191,7 +2191,7 @@
 
       ctx.translate(x, y);
       ctx.rotate(angle);
-
+	  
       ctx.drawImage(
         img,
         sourceX,
@@ -2487,6 +2487,7 @@
     // Viewport Camera State (Pan & Zoom)
     const viewportCanvas = document.getElementById('viewport-canvas');
     const vCtx = viewportCanvas.getContext('2d');
+
     let camX = 0;
     let camY = 0;
     let camZoom = 3;
@@ -4975,6 +4976,7 @@
       vCtx.save();
       vCtx.translate(camX, camY);
       vCtx.scale(camZoom, camZoom);
+	  vCtx.imageSmoothingEnabled = false;
 
       if (showTiledPreview) {
         if (drawEdgeWrapLine) {
