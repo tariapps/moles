@@ -473,7 +473,7 @@
   </aside>
 
   <!-- Right Main Viewport: Interactive Map Canvas -->
-  <main class="flex-1 h-[48vh] md:h-full relative checkerboard-bg overflow-hidden flex flex-col">
+  <main class="flex-1 h-[48vh] md:h-full relative isolate checkerboard-bg overflow-hidden flex flex-col">
     
     <!-- Floating Top Toolbar (Render Mode, 3x3 Tiled Wrap Preview & Zoom) -->
     <div id="top-toolbar" class="absolute top-3 left-3 right-3 z-10 flex flex-wrap items-center justify-between gap-2 pointer-events-none">
@@ -583,6 +583,8 @@
     </div>
 
     <!-- Interactive Display Canvas -->
+    <!-- WebGL2 map layer (sits under the 2D entity/overlay canvas) -->
+    <canvas id="gl-canvas" class="absolute inset-0 w-full h-full pixelated pointer-events-none" style="z-index:-1"></canvas>
     <canvas id="viewport-canvas" class="w-full h-full cursor-crosshair pixelated"></canvas>
 
     <!-- Live Mined Resources Counter HUD (Bottom Right) -->
@@ -2022,10 +2024,10 @@
     let minedCounts = {};
 
     // Dual offscreen canvases: Plain solid-color buffer & 1:1 Repetitive Textured buffer
-    let plainCanvas = document.createElement('canvas');
-    let plainCtx = plainCanvas.getContext('2d');
-    let texturedCanvas = document.createElement('canvas');
-    let texturedCtx = texturedCanvas.getContext('2d');
+    // CPU-side ABGR pixel mirrors of the two map layers. The GPU textures are kept
+    // in sync through sub-rectangle uploads (see MapGL below).
+    let plainPixels = null;    // Uint32Array(mapWidth*mapHeight)
+    let texturedPixels = null; // Uint32Array(mapWidth*mapHeight)
 	
 
     // Global animation settings
@@ -2492,6 +2494,186 @@
     let dragStartX = 0;
     let dragStartY = 0;
 
+
+    // =========================================================================
+    // WEBGL2 MAP RENDERER
+    //  - Two RGBA8 textures (plain / textured), NEAREST filtering, texelFetch()
+    //    so every map pixel is exactly zoom x zoom screen pixels (1:1 at zoom 1).
+    //  - Edits upload only the dirty sub-rectangle (texSubImage2D with
+    //    UNPACK_ROW_LENGTH/SKIP_*), directly from the CPU mirror - no copies.
+    //  - Wrap / 3x3 preview and plain|textured split are done in the shader.
+    // =========================================================================
+    const glCanvas = document.getElementById('gl-canvas');
+    const MapGL = (() => {
+      const gl = glCanvas.getContext('webgl2', {
+        alpha: true, premultipliedAlpha: true, antialias: false, depth: false,
+        stencil: false, preserveDrawingBuffer: false, powerPreference: 'high-performance'
+      });
+      if (!gl) {
+        console.error('WebGL2 is not available');
+        return null;
+      }
+      const state = { prog: null, vao: null, texPlain: null, texTex: null, w: 0, h: 0, u: {} };
+
+      const VS = `#version 300 es
+      void main() {
+        // full-screen triangle
+        vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
+        gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+      }`;
+      const FS = `#version 300 es
+      precision highp float;
+      precision highp int;
+      precision highp sampler2D;
+      uniform sampler2D uPlain;
+      uniform sampler2D uTex;
+      uniform vec2  uCam;     // camX, camY in screen px (top-left origin)
+      uniform float uZoom;
+      uniform float uViewH;   // viewport height in px
+      uniform float uSplitX;  // x < uSplitX -> plain, otherwise textured
+      uniform ivec2 uMap;     // map size in texels
+      uniform int   uTiled;   // 1 => 3x3 wrap preview, 0 => single map
+      out vec4 outColor;
+      void main() {
+        vec2 scr = vec2(gl_FragCoord.x, uViewH - gl_FragCoord.y); // pixel centre, top-left origin
+        vec2 w = floor((scr - uCam) / uZoom);
+        ivec2 t = ivec2(w);
+        if (uTiled == 1) {
+          if (t.x < -uMap.x || t.y < -uMap.y || t.x >= 2 * uMap.x || t.y >= 2 * uMap.y) { outColor = vec4(0.0); return; }
+          t = ivec2((t.x % uMap.x + uMap.x) % uMap.x, (t.y % uMap.y + uMap.y) % uMap.y);
+        } else {
+          if (t.x < 0 || t.y < 0 || t.x >= uMap.x || t.y >= uMap.y) { outColor = vec4(0.0); return; }
+        }
+        vec4 c = (scr.x < uSplitX) ? texelFetch(uPlain, t, 0) : texelFetch(uTex, t, 0);
+        outColor = vec4(c.rgb, 1.0);
+      }`;
+
+      function compile(type, src) {
+        const sh = gl.createShader(type);
+        gl.shaderSource(sh, src);
+        gl.compileShader(sh);
+        if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(sh));
+        return sh;
+      }
+
+      function initProgram() {
+        const prog = gl.createProgram();
+        gl.attachShader(prog, compile(gl.VERTEX_SHADER, VS));
+        gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, FS));
+        gl.linkProgram(prog);
+        if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
+        state.prog = prog;
+        state.vao = gl.createVertexArray();
+        for (const n of ['uPlain', 'uTex', 'uCam', 'uZoom', 'uViewH', 'uSplitX', 'uMap', 'uTiled']) {
+          state.u[n] = gl.getUniformLocation(prog, n);
+        }
+        gl.useProgram(prog);
+        gl.uniform1i(state.u.uPlain, 0);
+        gl.uniform1i(state.u.uTex, 1);
+        gl.disable(gl.DEPTH_TEST);
+        gl.disable(gl.BLEND);
+        gl.disable(gl.DITHER);
+        gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+      }
+
+      function makeTexture(w, h, unit) {
+        const t = gl.createTexture();
+        gl.activeTexture(gl.TEXTURE0 + unit);
+        gl.bindTexture(gl.TEXTURE_2D, t);
+        gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, w, h);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        return t;
+      }
+
+      // (Re)allocate GPU storage for a w x h map.
+      function allocate(w, h) {
+        if (state.texPlain) gl.deleteTexture(state.texPlain);
+        if (state.texTex) gl.deleteTexture(state.texTex);
+        const maxSize = gl.getParameter(gl.MAX_TEXTURE_SIZE);
+        if (w > maxSize || h > maxSize) console.warn(`Map ${w}x${h} exceeds GPU MAX_TEXTURE_SIZE ${maxSize}`);
+        state.texPlain = makeTexture(w, h, 0);
+        state.texTex = makeTexture(w, h, 1);
+        state.w = w;
+        state.h = h;
+      }
+
+      // Upload the rectangle [x, y, w, h] of a full-size Uint32Array straight into a texture.
+      function uploadRect(tex, unit, pixels, x, y, w, h) {
+        gl.activeTexture(gl.TEXTURE0 + unit);
+        gl.bindTexture(gl.TEXTURE_2D, tex);
+        gl.pixelStorei(gl.UNPACK_ROW_LENGTH, state.w);
+        gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, x);
+        gl.pixelStorei(gl.UNPACK_SKIP_ROWS, y);
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, x, y, w, h, gl.RGBA, gl.UNSIGNED_BYTE,
+          new Uint8Array(pixels.buffer, pixels.byteOffset, pixels.byteLength));
+        gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0);
+        gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, 0);
+        gl.pixelStorei(gl.UNPACK_SKIP_ROWS, 0);
+      }
+
+      function uploadAll() {
+        if (!state.w) return;
+        if (plainPixels) uploadRect(state.texPlain, 0, plainPixels, 0, 0, state.w, state.h);
+        if (texturedPixels) uploadRect(state.texTex, 1, texturedPixels, 0, 0, state.w, state.h);
+      }
+
+      function resize(w, h) {
+        if (glCanvas.width !== w) glCanvas.width = w;
+        if (glCanvas.height !== h) glCanvas.height = h;
+        gl.viewport(0, 0, w, h);
+      }
+
+      function draw(camX, camY, zoom, splitX, tiled) {
+        if (!state.w || gl.isContextLost()) return;
+        gl.useProgram(state.prog);
+        gl.bindVertexArray(state.vao);
+        gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, state.texPlain);
+        gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, state.texTex);
+        gl.uniform2f(state.u.uCam, camX, camY);
+        gl.uniform1f(state.u.uZoom, zoom);
+        gl.uniform1f(state.u.uViewH, glCanvas.height);
+        gl.uniform1f(state.u.uSplitX, splitX);
+        gl.uniform2i(state.u.uMap, state.w, state.h);
+        gl.uniform1i(state.u.uTiled, tiled ? 1 : 0);
+        gl.clearColor(0, 0, 0, 0);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+      }
+
+      function restore() {
+        initProgram();
+        if (state.w) { const w = state.w, h = state.h; state.texPlain = state.texTex = null; allocate(w, h); uploadAll(); }
+        gl.viewport(0, 0, glCanvas.width, glCanvas.height);
+      }
+
+      glCanvas.addEventListener('webglcontextlost', (e) => e.preventDefault());
+      glCanvas.addEventListener('webglcontextrestored', () => { restore(); renderViewport(); });
+
+      initProgram();
+      return { allocate, uploadRect, uploadAll, resize, draw, state };
+    })();
+
+    // Writes into the CPU mirrors are followed by an upload of just the touched rect.
+    function gpuUploadRect(x, y, w, h) {
+      if (!MapGL) return;
+      MapGL.uploadRect(MapGL.state.texPlain, 0, plainPixels, x, y, w, h);
+      MapGL.uploadRect(MapGL.state.texTex, 1, texturedPixels, x, y, w, h);
+    }
+
+    // PNG export of one of the CPU layers (the GL canvas itself is a viewport, not the map).
+    function layerToCanvas(pixels) {
+      const c = document.createElement('canvas');
+      c.width = mapWidth;
+      c.height = mapHeight;
+      const ctx = c.getContext('2d');
+      const img = new ImageData(new Uint8ClampedArray(pixels.buffer, pixels.byteOffset, pixels.byteLength), mapWidth, mapHeight);
+      ctx.putImageData(img, 0, 0);
+      return c;
+    }
+
     // Web Worker setup from inline script tag
     const workerBlob = new Blob([document.getElementById('map-worker').textContent], { type: 'application/javascript' });
     const workerUrl = URL.createObjectURL(workerBlob);
@@ -2621,13 +2803,11 @@
         initPerPixelHpMap();
         resetMinedCounters();
 
-        plainCanvas.width = mapWidth;
-        plainCanvas.height = mapHeight;
-        const clamped = new Uint8ClampedArray(data.rgbaBuffer);
-        const imgData = new ImageData(clamped, mapWidth, mapHeight);
-        plainCtx.putImageData(imgData, 0, 0);
+        plainPixels = new Uint32Array(data.rgbaBuffer);
+        texturedPixels = new Uint32Array(mapWidth * mapHeight);
+        if (MapGL) MapGL.allocate(mapWidth, mapHeight);
 
-        rebuildTexturedCanvas();
+        rebuildTexturedCanvas(); // fills texturedPixels and uploads both layers
 
         if (isFirstRender || !miner.active) {
           respawnMinerAt(Math.floor(mapWidth * 0.5), Math.floor(mapHeight * 0.5), false);
@@ -2809,12 +2989,6 @@
         const rw = rx1 - rx0 + 1;
         for (const [ry0, ry1] of yRanges) {
           const rh = ry1 - ry0 + 1;
-          const plainImg = plainCtx.createImageData(rw, rh);
-          const plain32 = new Uint32Array(plainImg.data.buffer);
-          const texImg = texturedCtx.createImageData(rw, rh);
-          const tex32 = new Uint32Array(texImg.data.buffer);
-
-          let ptr = 0;
           for (let y = ry0; y <= ry1; y++) {
             const rowOffset = y * mapWidth;
             for (let x = rx0; x <= rx1; x++) {
@@ -2824,21 +2998,18 @@
 
               let pCol = fallbackABGR[tid];
               if (damaged) pCol = applyDamageTintABGR(pCol, hpMap[idx], maxHpMap[idx]);
-              plain32[ptr] = pCol;
+              plainPixels[idx] = pCol;
 
               const tex = texEntries[tid];
               let tCol = tex
                 ? tex.data[(y % tex.height) * tex.width + (x % tex.width)]
                 : fallbackABGR[tid];
               if (damaged) tCol = applyDamageTintABGR(tCol, hpMap[idx], maxHpMap[idx]);
-              tex32[ptr] = tCol;
-
-              ptr++;
+              texturedPixels[idx] = tCol;
             }
           }
 
-          plainCtx.putImageData(plainImg, rx0, ry0);
-          texturedCtx.putImageData(texImg, rx0, ry0);
+          gpuUploadRect(rx0, ry0, rw, rh);
         }
       }
     }
@@ -4525,6 +4696,7 @@
       }
       viewportCanvas.width = nw;
       viewportCanvas.height = nh;
+      if (MapGL) MapGL.resize(nw, nh);
       viewportSizedOnce = true;
       if (miner.followCamera) centerCameraOnMiner();
       renderViewport();
@@ -4793,76 +4965,56 @@
       const vw = viewportCanvas.width;
       const vh = viewportCanvas.height;
       vCtx.clearRect(0, 0, vw, vh);
-      if (!plainCanvas.width) return;
+      if (!plainPixels || !MapGL) return;
 
-      const drawMapLayer = (sourceCanvas) => {
-        vCtx.save();
-        vCtx.imageSmoothingEnabled = false;
-        vCtx.translate(camX, camY);
-        vCtx.scale(camZoom, camZoom);
+      // --- Map layer (GPU): nearest, 1 texel = camZoom x camZoom screen px ---
+      const splitX = renderMode === 'plain' ? vw + 1 : (renderMode === 'split' ? Math.round(vw * splitRatio) : 0);
+      MapGL.draw(camX, camY, camZoom, splitX, showTiledPreview);
 
-        if (showTiledPreview) {
-          for (let ty = -1; ty <= 1; ty++) {
-            for (let tx = -1; tx <= 1; tx++) {
-              vCtx.drawImage(sourceCanvas, tx * mapWidth, ty * mapHeight);
-            }
-          }
+      // --- Overlay layer (2D canvas): borders, miner, entities ---
+      vCtx.save();
+      vCtx.translate(camX, camY);
+      vCtx.scale(camZoom, camZoom);
 
-          if(drawEdgeWrapLine){
-            vCtx.save();
-            vCtx.strokeStyle = 'rgba(56, 189, 248, 0.75)';
-            vCtx.lineWidth = 1.5 / camZoom;
-            vCtx.setLineDash([6 / camZoom, 4 / camZoom]);
-            vCtx.strokeRect(0, 0, mapWidth, mapHeight);
-            vCtx.restore();
-		  }
-
-          for (let ty = -1; ty <= 1; ty++) {
-            for (let tx = -1; tx <= 1; tx++) {
-              drawMinerAndEntitiesAtOffset(tx * mapWidth, ty * mapHeight);
-            }
-          }
-        } else {
-          vCtx.strokeStyle = 'rgba(148, 163, 184, 0.35)';
+      if (showTiledPreview) {
+        if (drawEdgeWrapLine) {
+          vCtx.save();
+          vCtx.strokeStyle = 'rgba(56, 189, 248, 0.75)';
           vCtx.lineWidth = 1.5 / camZoom;
-          vCtx.strokeRect(-0.5 / camZoom, -0.5 / camZoom, mapWidth + 1 / camZoom, mapHeight + 1 / camZoom);
-          vCtx.drawImage(sourceCanvas, 0, 0);
-
-          drawMinerAndEntitiesAtOffset(0, 0);
-          if (appConfig.seamless !== false) {
-            const margin = MINER_DIG_RADIUS + 12;
-            const wrapX = miner.x < margin ? mapWidth : (miner.x > mapWidth - margin ? -mapWidth : 0);
-            const wrapY = miner.y < margin ? mapHeight : (miner.y > mapHeight - margin ? -mapHeight : 0);
-            if (wrapX !== 0) drawMinerAndEntitiesAtOffset(wrapX, 0);
-            if (wrapY !== 0) drawMinerAndEntitiesAtOffset(0, wrapY);
-            if (wrapX !== 0 && wrapY !== 0) drawMinerAndEntitiesAtOffset(wrapX, wrapY);
-          }
+          vCtx.setLineDash([6 / camZoom, 4 / camZoom]);
+          vCtx.strokeRect(0, 0, mapWidth, mapHeight);
+          vCtx.restore();
         }
 
-        vCtx.restore();
-      };
-
-      if (renderMode === 'plain') {
-        drawMapLayer(plainCanvas);
-      } else if (renderMode === 'textured') {
-        drawMapLayer(texturedCanvas);
-      } else if (renderMode === 'split') {
-        const splitX = Math.round(vw * splitRatio);
-
+        for (let ty = -1; ty <= 1; ty++) {
+          for (let tx = -1; tx <= 1; tx++) {
+            drawMinerAndEntitiesAtOffset(tx * mapWidth, ty * mapHeight);
+          }
+        }
+      } else {
+        // Border is drawn outside the map only (the map used to be painted over its inner half).
         vCtx.save();
         vCtx.beginPath();
-        vCtx.rect(0, 0, splitX, vh);
-        vCtx.clip();
-        drawMapLayer(plainCanvas);
+        vCtx.rect(-1e6, -1e6, 2e6, 2e6);
+        vCtx.rect(0, 0, mapWidth, mapHeight);
+        vCtx.clip('evenodd');
+        vCtx.strokeStyle = 'rgba(148, 163, 184, 0.35)';
+        vCtx.lineWidth = 1.5 / camZoom;
+        vCtx.strokeRect(-0.5 / camZoom, -0.5 / camZoom, mapWidth + 1 / camZoom, mapHeight + 1 / camZoom);
         vCtx.restore();
 
-        vCtx.save();
-        vCtx.beginPath();
-        vCtx.rect(splitX, 0, vw - splitX, vh);
-        vCtx.clip();
-        drawMapLayer(texturedCanvas);
-        vCtx.restore();
+        drawMinerAndEntitiesAtOffset(0, 0);
+        if (appConfig.seamless !== false) {
+          const margin = MINER_DIG_RADIUS + 12;
+          const wrapX = miner.x < margin ? mapWidth : (miner.x > mapWidth - margin ? -mapWidth : 0);
+          const wrapY = miner.y < margin ? mapHeight : (miner.y > mapHeight - margin ? -mapHeight : 0);
+          if (wrapX !== 0) drawMinerAndEntitiesAtOffset(wrapX, 0);
+          if (wrapY !== 0) drawMinerAndEntitiesAtOffset(0, wrapY);
+          if (wrapX !== 0 && wrapY !== 0) drawMinerAndEntitiesAtOffset(wrapX, wrapY);
+        }
       }
+
+      vCtx.restore();
     }
 
     // =========================================================================
@@ -4935,13 +5087,9 @@
     }
 
     function rebuildTexturedCanvas() {
-      if (!currentTileIds) return;
-      texturedCanvas.width = mapWidth;
-      texturedCanvas.height = mapHeight;
+      if (!currentTileIds || !texturedPixels || texturedPixels.length !== mapWidth * mapHeight) return;
 
-      const outImgData = texturedCtx.createImageData(mapWidth, mapHeight);
-      const out32 = new Uint32Array(outImgData.data.buffer);
-
+      const out32 = texturedPixels;
       const { fallbackABGR, texEntries } = build256PaletteAndTextures();
 
       for (let y = 0; y < mapHeight; y++) {
@@ -4960,7 +5108,7 @@
         }
       }
 
-      texturedCtx.putImageData(outImgData, 0, 0);
+      if (MapGL) MapGL.uploadAll();
     }
 
     function updateTextureCountBadge() {
@@ -5837,8 +5985,8 @@
       document.getElementById('btn-share').addEventListener('click', copyShareableLink);
 
       document.getElementById('btn-export').addEventListener('click', () => {
-        const exportSource = renderMode === 'plain' ? plainCanvas : texturedCanvas;
-        if (!exportSource.width) return;
+        if (!plainPixels) return;
+        const exportSource = layerToCanvas(renderMode === 'plain' ? plainPixels : texturedPixels);
         const modeTag = renderMode === 'plain' ? 'plain' : 'textured';
         const wrapTag = appConfig.seamless ? '_seamless' : '';
         showToast(`Exporting ${mapWidth}×${mapHeight} (${modeTag}) PNG...`, 'info');
